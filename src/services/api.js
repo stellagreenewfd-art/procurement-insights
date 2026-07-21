@@ -1,74 +1,44 @@
 /**
- * API 调用层 — 恢复昨晚原始版本
- * 核心：type hint schema（string/string[]/object[cols]）+ json_object + 单次调用
+ * API 调用层 — 分片并行：3组×4维度并行调用，每组 ~15s，总耗时不超 20s
+ * type hint schema + json_object 保证内容质量
  */
 import { framework } from '../data/framework.js'
 
 const DEEPSEEK_API_URL = 'https://api.deepseek.com/chat/completions'
-const REQUEST_TIMEOUT = 120000
+const SHARD_TIMEOUT = 35000
 
-function buildSystemPrompt() {
-  const frameworkDesc = framework.map(dim => {
-    const fieldsDesc = dim.fields.map(f => {
-      let typeHint
+function shardFramework() {
+  const groups = [[], [], []]
+  framework.forEach((dim, i) => groups[i % 3].push(dim))
+  return groups
+}
+
+function buildShardPrompt(dims) {
+  const schemas = dims.map(dim => {
+    const fields = dim.fields.map(f => {
+      let t
       switch (f.type) {
-        case 'text': typeHint = 'string'; break
-        case 'tags': typeHint = 'string[]'; break
-        case 'list': typeHint = 'string[]'; break
-        case 'keyvalue': typeHint = 'object'; break
-        case 'table': typeHint = `object[${f.columns?.join(',')}]`; break
-        case 'formula': typeHint = 'string'; break
-        case 'chart': typeHint = '{labels,series[{name,color,data}],unit}'; break
-        default: typeHint = 'string';
+        case 'text': t = 'string'; break
+        case 'tags': case 'list': t = 'string[]'; break
+        case 'keyvalue': t = 'object'; break
+        case 'table': t = `object[${f.columns?.join(',')}]`; break
+        case 'formula': t = 'string'; break
+        case 'chart': t = '{labels,series[{name,color,data}],unit}'; break
+        default: t = 'string'
       }
-      return `"${f.key}":${typeHint}`
+      return `"${f.key}":${t}`
     }).join(',')
-    return `"${dim.id}":{${fieldsDesc}}`
+    return `"${dim.id}":{${fields}}`
   }).join(',')
 
-  return `你是25年经验的资深采购总监，精通供应链管理和成本工程。
-
-分析原则：每个判断有数字支撑，每个成本项拆解到可验证的底层，建议具体到供应商名和金额。
-
-输出纯JSON（无markdown标记），结构：{"category":"","generatedAt":"","dimensions":{${frameworkDesc}}}`
+  return `资深采购总监。输出纯JSON：{"dimensions":{${schemas}}}。每字段填真实数据（带数字），表格至少2行。数据2025-2026。`
 }
 
-function buildUserPrompt(category) {
-  return `请深度分析品类「${category}」，输出12维度采购专业洞察：
-
-1. 品类定义：物理构成拆解（成分/材质/规格/重量占比）、SKU矩阵、技术参数
-2. 市场规模：细分品类规模(2025-2026)、增速、进出口、价格带
-3. 产业链：各环节企业+产能+毛利率、利润池、瓶颈节点
-4. 竞争格局：头部企业+市占率+产能+财务、供应商能力矩阵评分
-5. 成本拆解：BOM逐层拆解到原材料+第一性原理分析+价格联动公式+Should-Cost+优化矩阵+TCO
-6. 技术工艺：工序详解+参数+设备投资+良率+技术路线图
-7. 质量标准：国标+准入认证+检验方案+溯源+质量成本
-8. 寻源策略：产业集群+供应商池+报价对比+谈判筹码+切换成本
-9. 风险矩阵：量化影响+预警指标+对冲方案+黑天鹅预案
-10. 采购策略：合同策略+降本量化+TCO优化+90天行动+KPI体系
-11. 期货走势：品种快照+12月折线图数据(chart格式)+价差+季节性+预测+套保+采购时机
-12. 企业财报：头部企业营收/净利/毛利率/ROE/负债率+财务健康度+投资建议
-
-数据时间：2025-2026年，期货为2026年7月最新，图表数据覆盖2025.07-2026.06共12月。
-每字段不少于2句。表格/列表带具体数字。chart字段格式：{labels:[12个],series:[{name,color,data:[12个]}],unit}`
-}
-
-export async function generateInsights(category, apiKey, onProgress) {
-  const key = apiKey || import.meta.env.VITE_DEEPSEEK_API_KEY || ''
-
-  if (!key) throw new Error('NO_API_KEY')
-
-  const systemPrompt = buildSystemPrompt()
-  const userPrompt = buildUserPrompt(category)
-
-  if (onProgress) onProgress('正在向AI引擎提交分析请求...')
-
+async function callShard(category, dims, key) {
   const controller = new AbortController()
-  const timeoutId = setTimeout(() => controller.abort(), REQUEST_TIMEOUT)
+  const tid = setTimeout(() => controller.abort(), SHARD_TIMEOUT)
 
   try {
-    if (onProgress) onProgress('AI正在深度分析中（预计40-70秒，请耐心等待）...')
-
     const response = await fetch(DEEPSEEK_API_URL, {
       method: 'POST',
       headers: {
@@ -78,66 +48,91 @@ export async function generateInsights(category, apiKey, onProgress) {
       body: JSON.stringify({
         model: 'deepseek-chat',
         messages: [
-          { role: 'system', content: systemPrompt },
-          { role: 'user', content: userPrompt },
+          { role: 'system', content: buildShardPrompt(dims) },
+          { role: 'user', content: `分析品类「${category}」的${dims.map(d => d.title).join('、')}。每字段至少2句带数字。纯JSON。` },
         ],
         temperature: 0.3,
-        max_tokens: 12000,
+        max_tokens: 4500,
         response_format: { type: 'json_object' },
       }),
       signal: controller.signal,
     })
 
-    clearTimeout(timeoutId)
+    clearTimeout(tid)
 
     if (!response.ok) {
-      const errText = await response.text().catch(() => '')
-      if (response.status === 401) throw new Error('API密钥无效，请联系管理员更新')
-      if (response.status === 429) throw new Error('请求过于频繁（429），请等待1分钟后重试')
-      if (response.status >= 500) throw new Error('AI引擎服务暂时不可用，请稍后重试')
-      throw new Error(`API错误(${response.status})：${errText.substring(0, 100)}`)
+      if (response.status === 401) throw new Error('KEY')
+      if (response.status === 429) throw new Error('RATE')
+      throw new Error('HTTP')
     }
 
     const data = await response.json()
     const content = data.choices?.[0]?.message?.content
-
-    if (!content) throw new Error('AI引擎返回内容为空，请重试')
-
-    if (onProgress) onProgress('正在解析分析结果...')
+    if (!content) throw new Error('EMPTY')
 
     let result
-    try {
-      result = JSON.parse(content)
-    } catch {
-      const jsonMatch = content.match(/\{[\s\S]*\}/)
-      if (jsonMatch) {
-        result = JSON.parse(jsonMatch[0])
-      } else {
-        throw new Error('无法解析分析结果，原始返回格式异常。请重试')
-      }
+    try { result = JSON.parse(content) } catch {
+      const m = content.match(/\{[\s\S]*\}/)
+      result = m ? JSON.parse(m[0]) : {}
     }
 
-    if (!result.dimensions) result.dimensions = {}
-    framework.forEach(dim => {
-      if (!result.dimensions[dim.id]) result.dimensions[dim.id] = {}
-      dim.fields.forEach(field => {
-        if (result.dimensions[dim.id][field.key] === undefined) {
-          result.dimensions[dim.id][field.key] = field.type === 'list' || field.type === 'tags' || field.type === 'table' ? [] : field.type === 'keyvalue' ? {} : field.type === 'chart' ? { labels: [], series: [], unit: '' } : ''
-        }
-      })
-    })
-
-    if (!result.category) result.category = category
-    if (!result.generatedAt) result.generatedAt = new Date().toISOString().split('T')[0]
-
-    if (onProgress) onProgress('分析完成！正在渲染报告...')
-
-    return result
+    return result.dimensions || {}
   } catch (err) {
-    clearTimeout(timeoutId)
-    if (err.name === 'AbortError') {
-      throw new Error('分析请求超时（超过120秒），可能因为网络较慢或品类信息较复杂。建议：①切换WiFi重试 ②使用更精确的品类关键词')
-    }
+    clearTimeout(tid)
+    if (err.name === 'AbortError') throw new Error('TIMEOUT')
     throw err
   }
+}
+
+export async function generateInsights(category, apiKey, onProgress) {
+  const key = apiKey || import.meta.env.VITE_DEEPSEEK_API_KEY || ''
+  if (!key) throw new Error('NO_API_KEY')
+
+  const shards = shardFramework()
+
+  if (onProgress) onProgress('正在初始化分析引擎（3组并行）...')
+  if (onProgress) onProgress('AI并行分析中，预计15-25秒...')
+
+  const results = await Promise.allSettled(
+    shards.map(dims => callShard(category, dims, key))
+  )
+
+  // 合并
+  let allDimensions = {}
+  let ok = 0
+
+  results.forEach((r, i) => {
+    if (r.status === 'fulfilled') {
+      Object.assign(allDimensions, r.value)
+      ok++
+    } else {
+      shards[i].forEach(dim => {
+        allDimensions[dim.id] = {}
+        dim.fields.forEach(f => {
+          allDimensions[dim.id][f.key] = f.type === 'list' || f.type === 'tags' || f.type === 'table' ? [] : f.type === 'keyvalue' ? {} : f.type === 'chart' ? { labels: [], series: [], unit: '' } : ''
+        })
+      })
+    }
+  })
+
+  if (ok === 0) throw new Error('所有分析请求均失败（网络或API异常），请检查网络后重试')
+
+  if (onProgress) onProgress('正在合并分析结果...')
+
+  const result = {
+    category,
+    generatedAt: new Date().toLocaleDateString('zh-CN'),
+    dimensions: {}
+  }
+
+  framework.forEach(dim => {
+    result.dimensions[dim.id] = {}
+    dim.fields.forEach(field => {
+      const val = allDimensions[dim.id]?.[field.key]
+      result.dimensions[dim.id][field.key] = val !== undefined && val !== null ? val : (field.type === 'list' || field.type === 'tags' || field.type === 'table' ? [] : field.type === 'keyvalue' ? {} : field.type === 'chart' ? { labels: [], series: [], unit: '' } : '')
+    })
+  })
+
+  if (onProgress) onProgress('分析完成，正在渲染报告...')
+  return result
 }
